@@ -1,0 +1,55 @@
+# ---------------------------------------------------------------------------
+# profiles.demo.yml  --  the one to actually run the demo with.
+#
+# Copy to ~/.dbt/profiles.yml:
+#     mkdir -p ~/.dbt && cp profiles.demo.yml ~/.dbt/profiles.yml
+#
+# WHY THIS DIFFERS FROM profiles.yml.example
+# ------------------------------------------
+# profiles.yml.example is the DESIGN -- three isolated environments, three
+# service users, three roles. That is what you present and defend.
+#
+# This file is the same design collapsed onto one trial account with one human
+# user, because standing up three sets of credentials for a 90-minute demo buys
+# nothing. Say exactly that if asked: "the three-environment split is in the
+# repo and in CI; on a trial account I run the prod target as myself."
+#
+# The target is deliberately named `prod`, and that matters for two reasons:
+#   1. macros/generate_schema_name.sql gives clean schema names on prod
+#      (MARTS, STAGING) rather than the prefixed dev ones -- so the object
+#      names match the documentation and the demo SQL.
+#   2. The masking and row-access post-hooks only fire on prod and ci. Running
+#      as dev would build the tables with no policies attached, and the
+#      governance demo would silently show unmasked data.
+# ---------------------------------------------------------------------------
+atg_revenue:
+  target: prod
+  outputs:
+
+    prod:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      role: "{{ env_var('SNOWFLAKE_ROLE', 'ACCOUNTADMIN') }}"
+      database: ATG_PROD
+      warehouse: ATG_TRANSFORM_WH
+      schema: analytics
+      threads: 8
+      client_session_keep_alive: true
+      query_tag: "atg-dbt"
+      retry_on_database_errors: true
+      connect_retries: 2
+
+    # A genuine sandbox, for trying a change without touching the demo build.
+    dev:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      role: "{{ env_var('SNOWFLAKE_ROLE', 'ACCOUNTADMIN') }}"
+      database: ATG_DEV
+      warehouse: ATG_TRANSFORM_WH
+      schema: "dbt_{{ env_var('DBT_USER_PREFIX', 'rl') }}"
+      threads: 8
+      query_tag: "atg-dbt-dev"

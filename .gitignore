@@ -1,0 +1,35 @@
+target/
+dbt_packages/
+logs/
+.user.yml
+*.log
+
+# Never commit credentials. profiles.yml is generated from the example
+# template and populated from environment variables at runtime.
+profiles.yml
+.env
+*.p8
+*.pem
+
+# ---------------------------------------------------------------------------
+# Generated source data. NEVER committed.
+#
+# Two reasons, and the second is the one that matters:
+#   1. It is ~150MB per run. Git handles source, not warehouses.
+#   2. It is fully REPRODUCIBLE. `make generate` recreates it byte for byte
+#      from a fixed seed, so committing it would store an output that is
+#      already implied by the code that made it -- and which would then drift
+#      out of step with that code the moment the generator changed.
+#
+# The rule this follows generally: commit the thing that produces the data,
+# never the data. The seed in generate_source_data.py is what makes that safe.
+# ---------------------------------------------------------------------------
+data/
+
+.venv/
+venv/
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/
+.idea/

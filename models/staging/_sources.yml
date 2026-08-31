@@ -1,0 +1,147 @@
+version: 2
+
+sources:
+
+  # ---------------------------------------------------------------------
+  # BOX OFFICE -- the transactional ticketing system.
+  # Landed by the EL job into RAW. High volume, at-least-once delivery,
+  # and the only source where late-arriving records are routine.
+  # ---------------------------------------------------------------------
+  - name: box_office
+    description: >
+      Raw extracts from the box office ticketing platform. Delivered as
+      append-only batches; duplicates and late arrivals are expected and are
+      handled downstream rather than assumed away.
+    database: "{{ target.database }}"
+    schema: raw
+    loaded_at_field: _loaded_at
+
+    freshness:
+      warn_after: {count: 12, period: hour}
+      error_after: {count: 36, period: hour}
+
+    tables:
+      - name: bo_orders
+        description: One row per basket. Header-level commercial attributes.
+        columns:
+          - name: order_id
+            description: Natural key. Unique per order in the source system.
+            data_tests: [not_null]
+          - name: customer_id
+            description: >
+              CRM customer reference. NOT guaranteed to resolve -- guest
+              checkout produces an id with no CRM record.
+          - name: booking_fee_pence
+            description: Per-order booking fee, in pence. Zero at the box office window.
+          - name: _loaded_at
+            description: Ingestion timestamp. The incremental watermark.
+            data_tests: [not_null]
+
+      - name: bo_order_lines
+        description: >
+          One row per ticket. THIS FEED CONTAINS DUPLICATES: the source
+          redelivers roughly 1.5% of rows with a later _loaded_at.
+        columns:
+          - name: ticket_id
+            description: Natural key. Duplicated across batches, unique after dedup.
+            data_tests: [not_null]
+          - name: face_value_pence
+            description: Ticket price before discount. Zero for comps and house seats.
+          - name: _loaded_at
+            data_tests: [not_null]
+
+      - name: bo_refunds
+        description: One row per refund. Refunds arrive days or weeks after the sale.
+        columns:
+          - name: refund_id
+            data_tests: [not_null, unique]
+          - name: ticket_id
+            description: The ticket being refunded.
+            data_tests: [not_null]
+
+  # ---------------------------------------------------------------------
+  # CATALOGUE -- product and scheduling reference data. Low volume,
+  # slowly changing, full-snapshot delivery.
+  # ---------------------------------------------------------------------
+  - name: catalogue
+    description: Venue estate, productions, the performance schedule and pricing structure.
+    database: "{{ target.database }}"
+    schema: raw
+    loaded_at_field: _loaded_at
+
+    freshness:
+      warn_after: {count: 2, period: day}
+      error_after: {count: 7, period: day}
+
+    tables:
+      - name: cat_venues
+        description: The venue estate. Real public reference data (names, capacities).
+        columns:
+          - name: venue_id
+            data_tests: [not_null, unique]
+          - name: seating_capacity
+            description: Full house capacity. The denominator of every yield metric.
+
+      - name: cat_productions
+        columns:
+          - name: production_id
+            data_tests: [not_null, unique]
+
+      - name: cat_performances
+        description: One row per scheduled performance. The event grain of the business.
+        columns:
+          - name: performance_id
+            data_tests: [not_null, unique]
+          - name: seats_available
+            description: >
+              Capacity minus house seats and production holds. This, not raw
+              capacity, is the correct denominator for a saleable-yield metric.
+
+      - name: cat_price_bands
+        columns:
+          - name: price_band_id
+            data_tests: [not_null, unique]
+
+      - name: cat_sales_agents
+        description: Third-party agents and their commission rates.
+        columns:
+          - name: agent_id
+            data_tests: [not_null, unique]
+
+  # ---------------------------------------------------------------------
+  # CRM -- customer master. CONTAINS PERSONAL DATA.
+  # Everything downstream of this source is subject to the controls in
+  # snowflake/03_masking_policies.sql.
+  # ---------------------------------------------------------------------
+  - name: crm
+    description: >
+      Customer master and promotional catalogue. CONTAINS PERSONAL DATA
+      (name, email, phone, date of birth, postcode). Handled by hashing in
+      staging and by dynamic data masking on the served dimension.
+    database: "{{ target.database }}"
+    schema: raw
+    loaded_at_field: _loaded_at
+
+    freshness:
+      warn_after: {count: 1, period: day}
+      error_after: {count: 3, period: day}
+
+    tables:
+      - name: crm_customers
+        description: >
+          Current-state customer master, delivered as a full snapshot with
+          upserts. History is captured by the dbt snapshot, not by the source.
+        columns:
+          - name: customer_id
+            data_tests: [not_null]
+          - name: email
+            description: PERSONAL DATA. Hashed in staging, masked in the mart.
+          - name: date_of_birth
+            description: PERSONAL DATA. Never served; only an age band is exposed.
+          - name: updated_at
+            description: Source change timestamp. Drives SCD2 change detection.
+
+      - name: crm_promotions
+        columns:
+          - name: promo_code
+            data_tests: [not_null, unique]

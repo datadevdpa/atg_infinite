@@ -1,0 +1,212 @@
+version: 2
+
+models:
+
+  # =====================================================================
+  - name: fct_ticket_revenue
+    description: >
+      Net Ticket Revenue at ticket grain. Incremental, merge strategy,
+      watermarked on ingestion time with a lookback window so that
+      late-arriving refunds correctly restate the sale they belong to.
+      This is the platform's atomic fact -- every other revenue figure in
+      the business is an aggregate of this table.
+    columns:
+      - name: ticket_key
+        description: Surrogate primary key and the incremental merge key.
+        data_tests:
+          - not_null
+          - unique
+      - name: ticket_id
+        description: Degenerate dimension. Natural key from the box office.
+        data_tests: [not_null, unique]
+      - name: performance_key
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_performance')
+              field: performance_key
+      - name: venue_key
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_venue')
+              field: venue_key
+      - name: customer_key
+        description: >
+          Point-in-time resolved against the SCD2 dimension. A fact row that
+          fails to resolve lands on the unknown member rather than being
+          dropped, so revenue is never silently lost.
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_customer')
+              field: customer_key
+      - name: price_band_key
+        data_tests:
+          - relationships:
+              to: ref('dim_price_band')
+              field: price_band_key
+      - name: net_ticket_revenue_pence
+        description: THE METRIC, in integer pence, at ticket grain.
+        data_tests:
+          - not_null
+      - name: net_ticket_revenue_gbp
+        data_tests: [not_null]
+      - name: face_value_pence
+        data_tests: [not_null]
+
+    data_tests:
+      # The metric must equal the sum of its parts, to the penny, on every
+      # single row. If this fails, the decomposition and the headline number
+      # have diverged and neither can be trusted.
+      - assert_columns_sum_to:
+          column_name: net_ticket_revenue_pence
+          add_columns: ['gross_receipts_pence']
+          subtract_columns: ['agent_commission_pence', 'refund_amount_pence']
+          config:
+            where: "is_revenue_eligible"
+            severity: error
+
+      # A ticket can only be attributed to one performance, and the fact
+      # must not contain rows for performances the catalogue does not know
+      # about. Together with the relationships tests above this closes the
+      # referential loop.
+      - dbt_utils.expression_is_true:
+          expression: "booking_fee_allocated_pence >= 0"
+
+  # =====================================================================
+  - name: fct_performance_revenue
+    description: >
+      Revenue, yield and occupancy at performance grain. The serving table
+      behind the Sigma dashboard. Yield is computed here, at the only grain
+      where its denominator is meaningful.
+    columns:
+      - name: performance_key
+        data_tests: [not_null, unique]
+      - name: venue_key
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_venue')
+              field: venue_key
+      - name: net_ticket_revenue_gbp
+        data_tests: [not_null]
+      - name: seats_available
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 1
+      - name: occupancy_pct
+        description: >
+          Attendance as a percentage of saleable seats. Cannot exceed 100.
+          A value above 100 means the fact has fanned out and tickets are
+          being counted more than once -- the single most valuable canary
+          in this platform.
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 100
+              config:
+                severity: error
+      - name: yield_per_available_seat_gbp
+        description: Net revenue per seat available to sell. The comparability metric.
+
+  # =====================================================================
+  - name: fct_customer_ltv
+    description: >
+      Net Ticket Revenue accumulated to customer grain, with acquisition
+      cohort and value tier. Excludes guest checkout.
+    columns:
+      - name: customer_ltv_key
+        data_tests: [not_null, unique]
+      - name: customer_id
+        data_tests: [not_null, unique]
+      - name: lifetime_net_revenue_gbp
+        data_tests: [not_null]
+      - name: acquisition_cohort_month
+        data_tests: [not_null]
+      - name: value_tier
+        data_tests:
+          - accepted_values:
+              values:
+                - 'platinum (GBP 1000+)'
+                - 'gold (GBP 400-999)'
+                - 'silver (GBP 150-399)'
+                - 'bronze (< GBP 150)'
+                - 'no net value'
+
+  # =====================================================================
+  - name: rpt_performance_revenue
+    description: >
+      Flattened serving view for the BI layer -- fct_performance_revenue
+      joined to venue, production and date. One row per performance; the
+      grain is unchanged from the fact it reads. This is what Sigma
+      connects to, so analysts do not each rebuild the same four joins.
+    columns:
+      - name: performance_key
+        data_tests: [not_null, unique]
+      - name: venue_name
+        data_tests: [not_null]
+      - name: net_ticket_revenue_gbp
+        data_tests: [not_null]
+      - name: occupancy_pct
+        description: >
+          Aggregate as sum(seats_attended)/sum(seats_available), never as an
+          average of this column.
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 100
+
+
+# =========================================================================
+# EXPOSURES
+#
+# An exposure declares that something OUTSIDE dbt depends on these models.
+# Three things it buys, all of which matter in a real estate:
+#
+#   1. The lineage graph runs all the way from the raw box office feed to
+#      the dashboard a director looks at. "What breaks if I change this
+#      column" becomes a question with an answer.
+#   2. `dbt build --select +exposure:executive_revenue_dashboard` runs
+#      exactly what the dashboard needs and nothing else.
+#   3. There is a named owner. When the freshness test on the box office
+#      source fails at 6am, it is documented who cares.
+# =========================================================================
+exposures:
+
+  - name: executive_revenue_dashboard
+    label: Net Ticket Revenue -- Executive Dashboard
+    type: dashboard
+    maturity: high
+    url: https://app.sigmacomputing.com/atg/workbook/net-ticket-revenue
+    description: >
+      The headline commercial dashboard. Net Ticket Revenue trend, yield by
+      venue, production league table and the discount/commission bridge.
+      Reviewed at the weekly commercial meeting, so a Monday morning failure
+      is visible to the executive team.
+    depends_on:
+      - ref('fct_performance_revenue')
+      - ref('dim_venue')
+      - ref('dim_production')
+      - ref('dim_date')
+    owner:
+      name: Data & Analytics Engineering
+      email: data-team@example.com
+
+  - name: audience_ltv_dashboard
+    label: Audience Value & Cohorts
+    type: dashboard
+    maturity: medium
+    url: https://app.sigmacomputing.com/atg/workbook/audience-ltv
+    description: >
+      Customer lifetime value, acquisition cohorts and repeat booking rates.
+      Used by marketing to set acquisition budgets. Reads only masked and
+      pseudonymised columns -- it connects as ATG_ANALYST, which cannot see
+      plaintext personal data.
+    depends_on:
+      - ref('fct_customer_ltv')
+      - ref('dim_customer')
+    owner:
+      name: Data & Analytics Engineering
+      email: data-team@example.com

@@ -1,0 +1,156 @@
+version: 2
+
+models:
+
+  # =====================================================================
+  # dim_venue -- carries an ENFORCED CONTRACT.
+  #
+  # Why a contract, and why only here (for now):
+  #
+  # A contract makes dbt verify, at build time, that the model produces
+  # exactly the columns and types declared below. If someone renames a
+  # column or widens a type, the build fails immediately with a clear
+  # message -- rather than succeeding and silently breaking the Sigma
+  # workbook, the reverse-ETL job and two scheduled reports downstream.
+  #
+  # It is applied here first because dim_venue is the most widely consumed
+  # object in the platform: every dashboard filters by venue. The models
+  # worth contracting are the ones other teams depend on. Contracting
+  # everything, including intermediate models nobody outside the project
+  # reads, mostly buys you YAML to maintain -- so the policy on this
+  # project is: contracts on the published dimensional interface, none on
+  # staging or intermediate.
+  # =====================================================================
+  - name: dim_venue
+    description: >
+      The venue estate. Type 1 dimension -- current attributes only.
+      Historic saleable capacity lives on dim_performance, where it belongs.
+    config:
+      contract:
+        enforced: true
+    columns:
+      - name: venue_key
+        description: Surrogate primary key. '-1' is the unknown member.
+        data_type: varchar(32)
+        constraints:
+          - type: not_null
+        data_tests: [unique, not_null]
+      - name: venue_id
+        description: Natural key from the catalogue system.
+        data_type: varchar(20)
+        constraints:
+          - type: not_null
+        data_tests: [unique]
+      - name: venue_name
+        data_type: varchar(120)
+      - name: city
+        data_type: varchar(80)
+      - name: region
+        data_type: varchar(80)
+      - name: seating_capacity
+        description: Physical house capacity.
+        data_type: number(38,0)
+      - name: capacity_band
+        data_type: varchar(40)
+      - name: ownership_type
+        data_type: varchar(20)
+      - name: opened_year
+        data_type: number(38,0)
+      - name: is_london
+        data_type: boolean
+      - name: source_loaded_at
+        data_type: timestamp_ntz
+
+  - name: dim_date
+    description: Conformed date dimension, including ATG's April-March financial year.
+    columns:
+      - name: date_key
+        data_tests: [not_null, unique]
+      - name: calendar_date
+        data_tests: [not_null, unique]
+
+  - name: dim_production
+    columns:
+      - name: production_key
+        data_tests: [not_null, unique]
+      - name: production_id
+        data_tests: [unique]
+
+  - name: dim_performance
+    description: >
+      One row per scheduled performance. Carries seats_available, the
+      non-additive denominator for every yield and occupancy calculation.
+    columns:
+      - name: performance_key
+        data_tests: [not_null, unique]
+      - name: performance_id
+        data_tests: [not_null, unique]
+      - name: venue_key
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_venue')
+              field: venue_key
+      - name: production_key
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('dim_production')
+              field: production_key
+      - name: seats_available
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 1
+
+  - name: dim_price_band
+    columns:
+      - name: price_band_key
+        data_tests: [not_null, unique]
+
+  - name: dim_promotion
+    columns:
+      - name: promotion_key
+        data_tests: [not_null, unique]
+
+  - name: dim_sales_agent
+    columns:
+      - name: sales_agent_key
+        data_tests: [not_null, unique]
+      - name: commission_rate
+        data_tests: [not_null]
+
+  - name: dim_customer
+    description: >
+      SCD Type 2 customer dimension. CONTAINS PERSONAL DATA protected by
+      Snowflake dynamic data masking policies applied in a post-hook.
+      One row per customer VERSION; join facts on customer_key, count
+      people on customer_id.
+    columns:
+      - name: customer_key
+        description: Surrogate key, unique per version.
+        data_tests: [not_null, unique]
+      - name: customer_id
+        description: Durable natural key. NOT unique -- one row per version.
+        data_tests: [not_null]
+      - name: customer_email
+        description: >
+          PERSONAL DATA. Masked by governance.mask_email for every role
+          except ATG_PII_READER.
+        meta:
+          contains_pii: true
+          masking_policy: mask_email
+      - name: first_name
+        meta: {contains_pii: true, masking_policy: mask_name}
+      - name: last_name
+        meta: {contains_pii: true, masking_policy: mask_name}
+      - name: postcode_district
+        meta: {contains_pii: true, masking_policy: mask_postcode}
+      - name: customer_email_hash
+        description: Salted SHA-256. Safe for all roles.
+      - name: valid_from
+        data_tests: [not_null]
+      - name: valid_to
+        data_tests: [not_null]
+      - name: is_current_version
+        data_tests: [not_null]

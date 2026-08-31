@@ -1,0 +1,233 @@
+name: CI -- Pull Request
+
+# ===========================================================================
+# WHAT THIS PIPELINE IS FOR
+#
+# To make it impossible to merge a change that breaks the platform, without
+# making the feedback loop so slow that people stop opening small pull
+# requests. Those two goals pull against each other, and every decision in
+# this file is a trade between them.
+#
+# THE FOUR GATES, cheapest first. Anything that can fail in 10 seconds runs
+# before anything that takes 4 minutes -- there is no point spinning up a
+# warehouse to discover a YAML file does not parse.
+#
+#   1. lint        sqlfluff. Seconds. No warehouse.
+#   2. parse       dbt parse + compile. Seconds. Catches broken refs, bad
+#                  Jinja, undefined macros, malformed YAML.
+#   3. unit tests  dbt unit tests. Fast, deterministic, no source data
+#                  needed -- they run against fixtures.
+#   4. build       dbt build against a REAL warehouse, in a schema unique to
+#                  this pull request, using Slim CI so only what changed is
+#                  rebuilt. Minutes.
+#
+# SLIM CI, and why it matters here
+# The `state:modified+` selector, deferred against production's manifest,
+# builds only the models this PR touched plus everything downstream of them.
+# A one-line change to a staging model rebuilds four models instead of
+# twenty-six. On this project that is roughly 40 seconds versus 4 minutes --
+# and on a real estate it is the difference between CI people wait for and
+# CI people route around.
+# ===========================================================================
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  # A new push supersedes the previous run. No point burning warehouse credits
+  # validating a commit that has already been replaced.
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  DBT_PROFILES_DIR: ${{ github.workspace }}
+  SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+  SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_CI_USER }}
+  SNOWFLAKE_PRIVATE_KEY_PATH: ${{ github.workspace }}/.ci_key.p8
+  PII_HASH_SALT: ${{ secrets.PII_HASH_SALT }}
+  GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+
+jobs:
+
+  # -----------------------------------------------------------------------
+  lint:
+    name: 1. Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Write CI credentials
+        run: |
+          echo "${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY }}" > .ci_key.p8
+          chmod 600 .ci_key.p8
+          cp profiles.yml.example profiles.yml
+
+      - name: dbt deps
+        run: dbt deps
+
+      - name: sqlfluff lint
+        # Lint only what changed. Linting the whole project on every PR
+        # punishes people for touching files near legacy code they did not
+        # write, which is how a linter gets switched off.
+        run: |
+          git fetch origin ${{ github.base_ref }} --depth=1
+          CHANGED=$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- 'models/**/*.sql' | tr '\n' ' ')
+          if [ -n "$CHANGED" ]; then
+            sqlfluff lint $CHANGED --config .sqlfluff
+          else
+            echo "No SQL models changed."
+          fi
+
+  # -----------------------------------------------------------------------
+  parse-and-unit-test:
+    name: 2. Parse & unit test
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Write CI credentials
+        run: |
+          echo "${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY }}" > .ci_key.p8
+          chmod 600 .ci_key.p8
+          cp profiles.yml.example profiles.yml
+
+      - run: dbt deps
+
+      - name: Compile the whole project
+        # Catches broken refs, undefined macros and malformed YAML without
+        # touching a single row of data.
+        run: dbt compile --target ci
+
+      - name: Unit tests
+        # Fixture-based. These assert the LOGIC -- fee allocation to the
+        # penny, the NTR formula -- and they do not depend on what happens to
+        # be in the warehouse today.
+        run: dbt test --select "test_type:unit" --target ci
+
+  # -----------------------------------------------------------------------
+  build:
+    name: 3. Build changed models
+    runs-on: ubuntu-latest
+    needs: parse-and-unit-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Write CI credentials
+        run: |
+          echo "${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY }}" > .ci_key.p8
+          chmod 600 .ci_key.p8
+          cp profiles.yml.example profiles.yml
+
+      - run: dbt deps
+
+      - name: Fetch production manifest
+        # The state comparison target. If it is unavailable (first ever run,
+        # or an expired artifact) we fall back to a full build rather than
+        # skipping the gate -- a CI job that silently tests nothing is worse
+        # than a slow one.
+        id: manifest
+        continue-on-error: true
+        uses: dawidd6/action-download-artifact@v6
+        with:
+          workflow: cd_deploy_production.yml
+          branch: main
+          name: prod-manifest
+          path: ci_state/
+          if_no_artifact_found: warn
+
+      - name: Build (Slim CI where possible)
+        run: |
+          if [ -f ci_state/manifest.json ]; then
+            echo "::notice::Slim CI -- building modified models and their children only"
+            dbt build --target ci \
+              --select "state:modified+" \
+              --defer --state ci_state/ \
+              --fail-fast
+          else
+            echo "::notice::No production manifest available -- full build"
+            dbt build --target ci --fail-fast
+          fi
+
+      - name: Source freshness
+        continue-on-error: true
+        run: dbt source freshness --target ci
+
+      - name: Test summary
+        if: always()
+        run: |
+          echo "### dbt build results" >> $GITHUB_STEP_SUMMARY
+          if [ -f target/run_results.json ]; then
+            python - <<'PY' >> $GITHUB_STEP_SUMMARY
+          import json
+          r = json.load(open("target/run_results.json"))
+          from collections import Counter
+          c = Counter(x["status"] for x in r["results"])
+          print(f"| Status | Count |\n|---|---|")
+          for k, v in sorted(c.items()):
+              print(f"| {k} | {v} |")
+          fails = [x for x in r["results"] if x["status"] in ("fail", "error")]
+          if fails:
+              print("\n**Failures**\n")
+              for f in fails[:20]:
+                  print(f"- `{f['unique_id']}` -- {f['status']}")
+          PY
+          fi
+
+  # -----------------------------------------------------------------------
+  cleanup:
+    name: 4. Drop PR schema
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.merged == true || github.event.action == 'closed'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.11'}
+      - run: pip install snowflake-connector-python cryptography
+      - name: Drop the ephemeral schema
+        # Without this, every PR leaves a schema behind forever and the CI
+        # database becomes an archaeology site.
+        run: |
+          echo "${{ secrets.SNOWFLAKE_CI_PRIVATE_KEY }}" > .ci_key.p8
+          python - <<'PY'
+          import os, snowflake.connector
+          from cryptography.hazmat.primitives import serialization
+          k = serialization.load_pem_private_key(open(".ci_key.p8","rb").read(), password=None)
+          conn = snowflake.connector.connect(
+              account=os.environ["SNOWFLAKE_ACCOUNT"],
+              user=os.environ["SNOWFLAKE_USER"],
+              private_key=k.private_bytes(serialization.Encoding.DER,
+                                          serialization.PrivateFormat.PKCS8,
+                                          serialization.NoEncryption()),
+              role="TRANSFORMER_CI", database="ATG_CI")
+          pr = os.environ["GITHUB_PR_NUMBER"]
+          cur = conn.cursor()
+          cur.execute(f"show schemas like 'PR_{pr}%' in database ATG_CI")
+          for row in cur.fetchall():
+              print("dropping", row[1])
+              cur.execute(f"drop schema if exists ATG_CI.{row[1]} cascade")
+          PY

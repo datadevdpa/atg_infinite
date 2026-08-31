@@ -1,0 +1,13 @@
+# Core transformation stack
+dbt-core~=1.9.0
+dbt-snowflake~=1.9.0
+
+# Linting / code quality (used by pre-commit and CI)
+sqlfluff~=3.2.5
+sqlfluff-templater-dbt~=3.2.5
+
+# Synthetic source data generation + load
+pandas~=2.2.0
+numpy>=1.26
+Faker~=30.0.0
+snowflake-connector-python~=3.12.0

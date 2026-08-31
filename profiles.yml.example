@@ -1,0 +1,61 @@
+# ---------------------------------------------------------------------------
+# profiles.yml template
+#
+# SECURITY NOTE (this is deliberate, and worth saying out loud in a review):
+#   * No credential value is ever written into this repository.
+#   * Every secret is read from an environment variable at runtime.
+#   * Authentication is key-pair, not password. There is no shared password to
+#     leak, rotation is a single ALTER USER, and it cannot be shoulder-surfed
+#     off a screen share.
+#   * The private key itself lives outside the repo (~/.ssh/) and is gitignored
+#     by extension anyway.
+#
+# Copy to ~/.dbt/profiles.yml and populate the environment variables.
+# ---------------------------------------------------------------------------
+atg_revenue:
+  target: dev
+  outputs:
+
+    # ---- Developer sandbox ------------------------------------------------
+    # Each developer builds into their own schema prefix so nobody clobbers
+    # anybody. dbt appends the layer schema (staging/marts/...) to this.
+    dev:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      private_key_passphrase: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PASSPHRASE', '') }}"
+      role: TRANSFORMER_DEV
+      database: ATG_DEV
+      warehouse: ATG_TRANSFORM_WH
+      schema: "dbt_{{ env_var('DBT_USER_PREFIX', 'dev') }}"
+      threads: 8
+      client_session_keep_alive: false
+      query_tag: "dbt-dev"
+
+    # ---- Continuous integration -------------------------------------------
+    # Ephemeral schema per pull request, dropped when the PR closes.
+    ci:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      role: TRANSFORMER_CI
+      database: ATG_CI
+      warehouse: ATG_CI_WH
+      schema: "pr_{{ env_var('GITHUB_PR_NUMBER', '0') }}"
+      threads: 12
+      query_tag: "dbt-ci"
+
+    # ---- Production --------------------------------------------------------
+    prod:
+      type: snowflake
+      account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+      user: "{{ env_var('SNOWFLAKE_USER') }}"
+      private_key_path: "{{ env_var('SNOWFLAKE_PRIVATE_KEY_PATH') }}"
+      role: TRANSFORMER_PROD
+      database: ATG_PROD
+      warehouse: ATG_TRANSFORM_WH
+      schema: analytics
+      threads: 12
+      query_tag: "dbt-prod"

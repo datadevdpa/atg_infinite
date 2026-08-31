@@ -1,0 +1,126 @@
+version: 2
+
+models:
+
+  - name: int_orders__enriched
+    description: Orders joined to promotion and agent context.
+    columns:
+      - name: order_id
+        data_tests: [not_null, unique]
+      - name: agent_commission_rate
+        description: Defaulted to zero for direct sales, never null.
+        data_tests:
+          - not_null
+
+  - name: int_refunds__by_ticket
+    description: >
+      Refunds collapsed to exactly one row per ticket. The uniqueness test
+      here is what guarantees the downstream join to the ticket fact cannot
+      fan out and double-count revenue.
+    columns:
+      - name: ticket_id
+        data_tests: [not_null, unique]
+
+  - name: int_ticket_lines__fee_allocated
+    description: Booking fees allocated from order grain down to ticket grain.
+    columns:
+      - name: ticket_id
+        data_tests: [not_null, unique]
+      - name: booking_fee_allocated_pence
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+
+  - name: int_ticket_revenue__components
+    description: >
+      Net Ticket Revenue decomposed into its constituent parts. The model the
+      whole platform exists to produce.
+    columns:
+      - name: ticket_id
+        data_tests: [not_null, unique]
+      - name: net_ticket_revenue_pence
+        data_tests:
+          - not_null
+      - name: agent_commission_pence
+        description: >
+          Commission can never exceed gross receipts. If it does, a commission
+          rate has been entered as a percentage rather than a fraction -- a
+          real and expensive mistake that this catches immediately.
+        data_tests:
+          - dbt_utils.expression_is_true:
+              expression: "<= gross_receipts_pence"
+
+
+# =========================================================================
+# UNIT TESTS
+#
+# These are not data tests. A data test asks "is the data in the warehouse
+# correct today". A unit test asks "is the LOGIC correct", against fixed
+# inputs, without touching the warehouse at all.
+#
+# That distinction matters most for exactly the code below: penny-accurate
+# fee allocation and the revenue formula. Both are pure arithmetic, both are
+# easy to break during a refactor, and both fail silently -- the pipeline
+# still runs, the dashboard still renders, the number is just wrong.
+#
+# A data test would only catch that if real data happened to contain the
+# awkward case. A unit test guarantees the awkward case is tested on every
+# single run, including in CI, before the code ever reaches production.
+# =========================================================================
+unit_tests:
+
+  - name: test_booking_fee_allocates_exactly_when_not_divisible
+    description: >
+      GBP 1.00 booking fee across 3 tickets. Naive division gives 33p each and
+      loses a penny; largest-remainder allocation gives 34/33/33, which sums
+      back to exactly 100. This is the case that breaks reconciliation with
+      finance, so it is the case that is pinned.
+    model: int_ticket_lines__fee_allocated
+    given:
+      - input: ref('stg_box_office__order_lines')
+        rows:
+          - {ticket_id: 'TKT-A', order_id: 'ORD-1', performance_id: 'P1', price_band_id: 'B1', seat_row: 'A', seat_number: 1, ticket_status: 'issued', issued_at: '2025-01-10 19:00:00', issued_date: '2025-01-10', face_value_pence: 3000, discount_pence: 0, ticket_price_paid_pence: 3000, is_complimentary: false, is_refunded: false, loaded_at: '2025-01-10 21:00:00', batch_id: 'B'}
+          - {ticket_id: 'TKT-B', order_id: 'ORD-1', performance_id: 'P1', price_band_id: 'B1', seat_row: 'A', seat_number: 2, ticket_status: 'issued', issued_at: '2025-01-10 19:00:00', issued_date: '2025-01-10', face_value_pence: 3000, discount_pence: 0, ticket_price_paid_pence: 3000, is_complimentary: false, is_refunded: false, loaded_at: '2025-01-10 21:00:00', batch_id: 'B'}
+          - {ticket_id: 'TKT-C', order_id: 'ORD-1', performance_id: 'P1', price_band_id: 'B1', seat_row: 'A', seat_number: 3, ticket_status: 'issued', issued_at: '2025-01-10 19:00:00', issued_date: '2025-01-10', face_value_pence: 3000, discount_pence: 0, ticket_price_paid_pence: 3000, is_complimentary: false, is_refunded: false, loaded_at: '2025-01-10 21:00:00', batch_id: 'B'}
+      - input: ref('int_orders__enriched')
+        rows:
+          - {order_id: 'ORD-1', booking_fee_pence: 100, ticket_count: 3}
+    expect:
+      rows:
+        - {ticket_id: 'TKT-A', booking_fee_allocated_pence: 34}
+        - {ticket_id: 'TKT-B', booking_fee_allocated_pence: 33}
+        - {ticket_id: 'TKT-C', booking_fee_allocated_pence: 33}
+
+  - name: test_net_ticket_revenue_formula
+    description: >
+      Pins the metric definition itself. Three cases that together cover every
+      branch of the formula:
+        1. a normal confirmed sale with an agent commission
+        2. a cancelled order, which must contribute exactly zero
+        3. a refunded ticket, where the refund comes off net revenue
+      If someone changes the NTR formula, this test tells them -- in CI, in a
+      pull request, with a diff -- rather than finance telling them in a month.
+    model: int_ticket_revenue__components
+    given:
+      - input: ref('int_ticket_lines__fee_allocated')
+        rows:
+          - {ticket_id: 'T1', order_id: 'O1', performance_id: 'P1', price_band_id: 'B1', seat_row: 'A', seat_number: 1, ticket_status: 'issued',   issued_at: '2025-01-10 19:00:00', issued_date: '2025-01-10', is_complimentary: false, tickets_in_order: 1, face_value_pence: 3000, discount_pence: 500, ticket_price_paid_pence: 2500, booking_fee_allocated_pence: 285, loaded_at: '2025-01-10 21:00:00'}
+          - {ticket_id: 'T2', order_id: 'O2', performance_id: 'P1', price_band_id: 'B1', seat_row: 'A', seat_number: 2, ticket_status: 'issued',   issued_at: '2025-01-10 19:00:00', issued_date: '2025-01-10', is_complimentary: false, tickets_in_order: 1, face_value_pence: 3000, discount_pence: 500, ticket_price_paid_pence: 2500, booking_fee_allocated_pence: 285, loaded_at: '2025-01-10 21:00:00'}
+          - {ticket_id: 'T3', order_id: 'O3', performance_id: 'P1', price_band_id: 'B1', seat_row: 'A', seat_number: 3, ticket_status: 'refunded', issued_at: '2025-01-10 19:00:00', issued_date: '2025-01-10', is_complimentary: false, tickets_in_order: 1, face_value_pence: 3000, discount_pence: 500, ticket_price_paid_pence: 2500, booking_fee_allocated_pence: 285, loaded_at: '2025-01-10 21:00:00'}
+      - input: ref('int_orders__enriched')
+        rows:
+          - {order_id: 'O1', customer_id: 'C1', ordered_at: '2025-01-05 10:00:00', order_date: '2025-01-05', sales_channel: 'agent', payment_method: 'card', order_status: 'confirmed', is_confirmed: true,  promo_code: null, discount_mechanic: null, is_promo_out_of_window: false, agent_id: 'A1', agent_commission_rate: 0.095}
+          - {order_id: 'O2', customer_id: 'C2', ordered_at: '2025-01-05 10:00:00', order_date: '2025-01-05', sales_channel: 'agent', payment_method: 'card', order_status: 'cancelled', is_confirmed: false, promo_code: null, discount_mechanic: null, is_promo_out_of_window: false, agent_id: 'A1', agent_commission_rate: 0.095}
+          - {order_id: 'O3', customer_id: 'C3', ordered_at: '2025-01-05 10:00:00', order_date: '2025-01-05', sales_channel: 'agent', payment_method: 'card', order_status: 'confirmed', is_confirmed: true,  promo_code: null, discount_mechanic: null, is_promo_out_of_window: false, agent_id: 'A1', agent_commission_rate: 0.095}
+      - input: ref('int_refunds__by_ticket')
+        rows:
+          - {ticket_id: 'T3', refund_amount_pence: 2500, refund_count: 1, last_refunded_at: '2025-02-01 10:00:00', is_cancellation_refund: false, primary_refund_reason: 'customer_request', refund_loaded_at: '2025-02-01 12:00:00'}
+    expect:
+      rows:
+        # gross receipts 2785 ; commission round(2785 * 0.095) = 265 ; no refund
+        - {ticket_id: 'T1', gross_receipts_pence: 2785, agent_commission_pence: 265, net_ticket_revenue_pence: 2520, seats_attended: 1}
+        # cancelled: contributes nothing, but the row still exists
+        - {ticket_id: 'T2', gross_receipts_pence: 2785, agent_commission_pence: 265, net_ticket_revenue_pence: 0,    seats_attended: 0}
+        # refunded: 2785 - 265 - 2500 = 20 (we keep the booking fee, less commission)
+        - {ticket_id: 'T3', gross_receipts_pence: 2785, agent_commission_pence: 265, net_ticket_revenue_pence: 20,   seats_attended: 0}

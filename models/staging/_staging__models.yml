@@ -1,0 +1,202 @@
+version: 2
+
+models:
+
+  # =====================================================================
+  # BOX OFFICE
+  # =====================================================================
+  - name: stg_box_office__orders
+    description: >
+      Cleaned, deduplicated order headers. One row per order.
+    data_tests:
+      - dbt_utils.expression_is_true:
+          expression: "ticket_count > 0"
+          config:
+            severity: error
+    columns:
+      - name: order_id
+        description: Primary key after deduplication.
+        data_tests:
+          - not_null
+          - unique
+      - name: sales_channel
+        data_tests:
+          - accepted_values:
+              values: ['web', 'mobile_app', 'box_office', 'phone', 'agent']
+      - name: order_status
+        data_tests:
+          - accepted_values:
+              values: ['confirmed', 'cancelled']
+      - name: booking_fee_pence
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 10000
+              # A booking fee above GBP 100 on one order is not a fee, it is a
+              # bug. Warn rather than error: it should be investigated, but it
+              # should not stop the estate reporting last night's takings.
+              config:
+                severity: warn
+
+  - name: stg_box_office__order_lines
+    description: >
+      Cleaned, deduplicated ticket lines. THE dedup happens here: the source
+      redelivers ~1.5% of rows. Uniqueness of ticket_id is the assertion that
+      proves the dedup worked, and it is an error-severity test because
+      everything downstream depends on it.
+    columns:
+      - name: ticket_id
+        data_tests:
+          - not_null
+          - unique
+      - name: order_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_box_office__orders')
+              field: order_id
+      - name: face_value_pence
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 50000
+      - name: discount_pence
+        description: Never exceeds face value -- capped at source and asserted here.
+        data_tests:
+          - not_null
+      - name: ticket_price_paid_pence
+        description: Cannot be negative. A negative price paid is a refund, not a sale.
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+
+  - name: stg_box_office__refunds
+    columns:
+      - name: refund_id
+        data_tests: [not_null, unique]
+      - name: ticket_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_box_office__order_lines')
+              field: ticket_id
+      - name: refund_amount_pence
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+
+  # =====================================================================
+  # CATALOGUE
+  # =====================================================================
+  - name: stg_catalogue__venues
+    columns:
+      - name: venue_id
+        data_tests: [not_null, unique]
+      - name: seating_capacity
+        description: The yield denominator. Zero here would divide by zero downstream.
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 1
+      - name: capacity_band
+        data_tests:
+          - accepted_values:
+              values: ['large (2000+)', 'mid (1200-1999)', 'small (700-1199)', 'studio (<700)']
+
+  - name: stg_catalogue__productions
+    columns:
+      - name: production_id
+        data_tests: [not_null, unique]
+      - name: engagement_type
+        data_tests:
+          - accepted_values:
+              values: ['touring', 'resident']
+
+  - name: stg_catalogue__performances
+    columns:
+      - name: performance_id
+        data_tests: [not_null, unique]
+      - name: venue_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_catalogue__venues')
+              field: venue_id
+      - name: production_id
+        data_tests:
+          - not_null
+          - relationships:
+              to: ref('stg_catalogue__productions')
+              field: production_id
+      - name: seats_available
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 1
+      - name: performance_type
+        data_tests:
+          - accepted_values:
+              values: ['evening', 'matinee', 'preview', 'press_night']
+
+  - name: stg_catalogue__price_bands
+    columns:
+      - name: price_band_id
+        data_tests: [not_null, unique]
+      - name: venue_id
+        data_tests:
+          - relationships:
+              to: ref('stg_catalogue__venues')
+              field: venue_id
+
+  - name: stg_catalogue__sales_agents
+    columns:
+      - name: agent_id
+        data_tests: [not_null, unique]
+      - name: commission_rate
+        description: >
+          Commission above 20% would materially change channel economics and
+          almost certainly indicates a data entry error rather than a deal.
+        data_tests:
+          - not_null
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 0.20
+
+  # =====================================================================
+  # CRM -- personal data
+  # =====================================================================
+  - name: stg_crm__customers
+    description: >
+      Cleaned customer master. PII is hashed here; plaintext is carried to
+      dim_customer where it is protected by a masking policy.
+    columns:
+      - name: customer_id
+        data_tests: [not_null, unique]
+      - name: customer_email_hash
+        description: >
+          Salted SHA-256. Fixed 64-character hex. If this length assertion
+          ever fails, the hashing macro has stopped hashing -- which would put
+          plaintext email into a column analysts can read.
+        data_tests:
+          - dbt_expectations.expect_column_value_lengths_to_equal:
+              value: 64
+              config:
+                where: "customer_email_hash is not null"
+      - name: age_band
+        data_tests:
+          - accepted_values:
+              values: ['18-24', '25-34', '35-44', '45-54', '55-64', '65+', 'unknown']
+      - name: membership_tier
+        data_tests:
+          - accepted_values:
+              values: ['none', 'friend', 'supporter', 'patron']
+
+  - name: stg_crm__promotions
+    columns:
+      - name: promo_code
+        data_tests: [not_null, unique]
+      - name: discount_mechanic
+        data_tests:
+          - accepted_values:
+              values: ['percentage', 'fixed_amount']

@@ -1,0 +1,84 @@
+# ---------------------------------------------------------------------------
+# ATG-style Live Entertainment Revenue Platform
+# Headline metric: Net Ticket Revenue (NTR)
+# Architecture:    Medallion (bronze -> silver -> gold) + Kimball star schema
+# ---------------------------------------------------------------------------
+name: 'atg_revenue'
+version: '1.0.0'
+config-version: 2
+
+profile: 'atg_revenue'
+
+model-paths:    ["models"]
+macro-paths:    ["macros"]
+snapshot-paths: ["snapshots"]
+seed-paths:     ["seeds"]
+test-paths:     ["tests"]
+analysis-paths: ["analyses"]
+
+target-path: "target"
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# ---------------------------------------------------------------------------
+# Project variables
+# ---------------------------------------------------------------------------
+vars:
+  # How far back an incremental run re-scans, to absorb late-arriving box
+  # office rows. Set deliberately wider than the worst observed arrival lag.
+  incremental_lookback_days: 3
+
+  # Anything on/after this date is in scope. Keeps dev runs cheap.
+  start_date: '2024-01-01'
+
+  # Currency the platform reports in. Source is pence/minor units.
+  reporting_currency: 'GBP'
+
+# ---------------------------------------------------------------------------
+# Model layer configuration
+#
+# Materialisation policy, and the reasoning behind it:
+#   staging      -> view    : thin, cheap, always fresh, never queried by BI
+#   intermediate -> ephemeral/view : business logic, not a serving surface
+#   marts        -> table   : BI reads these; pay the cost once at build time
+# ---------------------------------------------------------------------------
+models:
+  atg_revenue:
+    +persist_docs:
+      relation: true
+      columns: true
+
+    staging:
+      +materialized: view
+      +schema: staging
+      +tags: ['bronze', 'staging']
+
+    intermediate:
+      +materialized: view
+      +schema: intermediate
+      +tags: ['silver', 'intermediate']
+
+    marts:
+      +materialized: table
+      +schema: marts
+      +tags: ['gold', 'marts']
+      core:
+        +tags: ['dimensional']
+      finance:
+        +tags: ['finance', 'metric']
+
+snapshots:
+  atg_revenue:
+    +target_schema: snapshots
+    +tags: ['scd2']
+
+seeds:
+  atg_revenue:
+    +schema: seeds
+    +quote_columns: false
+
+tests:
+  atg_revenue:
+    +store_failures: true
+    +schema: dq_failures
