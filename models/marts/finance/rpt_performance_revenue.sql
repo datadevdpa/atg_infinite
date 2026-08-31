@@ -160,7 +160,8 @@ select
     pr.yield_per_available_seat_gbp,
     pr.yield_per_capacity_seat_gbp,
     pr.occupancy_pct,
-    pr.discount_rate_pct
+    pr.discount_rate_pct,
+    pr.net_revenue_per_attendee_gbp
 
 from performance_revenue as pr
 left join venues      as v on pr.venue_key = v.venue_key
