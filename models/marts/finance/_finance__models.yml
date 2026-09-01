@@ -110,6 +110,19 @@ models:
                 severity: error
       - name: yield_per_available_seat_gbp
         description: Net revenue per seat available to sell. The comparability metric.
+      - name: net_revenue_per_attendee_gbp
+        description: >
+          Net Ticket Revenue divided by seats ACTUALLY ATTENDED. Distinct from
+          average ticket price: net of agent commission and refunds, inclusive
+          of booking fee. The upper bound catches a collapsed denominator --
+          if seats_attended were ever wrong, this is the first number to go
+          implausible.
+        data_tests:
+          - dbt_expectations.expect_column_values_to_be_between:
+              min_value: 0
+              max_value: 500
+              config:
+                severity: error
 
   # =====================================================================
   - name: fct_customer_ltv

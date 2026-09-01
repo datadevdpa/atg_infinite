@@ -33,3 +33,7 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+
+# Personal interview prep — never in the shared repo
+_prep/
+docs/0[78]_*.md

@@ -161,6 +161,22 @@ final as (
                     / aggregated.face_value_pence, 2) as number(9, 2))
         end                                               as discount_rate_pct,
 
+        -- Revenue per attendee: what each person in the room was actually
+        -- worth. Distinct from average ticket price, and the difference is
+        -- the point -- this is net of commission and refunds and includes
+        -- the booking fee, so it is what the business KEEPS per bum on seat.
+        --
+        -- The denominator is seats_attended, not tickets_sold: a refunded
+        -- ticket was sold and then un-sold, and the seat was empty on the
+        -- night. Dividing by tickets sold would understate the value of
+        -- everyone who actually turned up.
+        case
+            when aggregated.seats_attended > 0
+            then cast(round(
+                    aggregated.net_ticket_revenue_pence / 100.0
+                    / aggregated.seats_attended, 2) as number(18, 2))
+        end                                               as net_revenue_per_attendee_gbp,
+
         current_timestamp()                               as dbt_updated_at
 
     from aggregated
